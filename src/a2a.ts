@@ -169,9 +169,16 @@ export function formatPrices(
     .join("\n");
 }
 
+/** Upstream text is printed as is, so it must not control the terminal. */
+export function printable(text: string): string {
+  return text.replace(/(?![\n\t])[\p{Cc}\p{Cf}]/gu, "");
+}
+
 function parseJson<T>(raw: string, label: string): T {
   try {
-    return JSON.parse(raw) as T;
+    return JSON.parse(raw, (_key, value) =>
+      typeof value === "string" ? printable(value) : value,
+    ) as T;
   } catch {
     throw new Error(`${label} returned invalid JSON`);
   }
@@ -192,6 +199,15 @@ export class A2aClient {
     this.agentCardUrl = agentCardUrl;
   }
 
+  private authorization(): Record<string, string> {
+    if (!this.apiKey) return {};
+    const { protocol, hostname } = new URL(this.url);
+    if (protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(hostname)) {
+      throw new Error("SUWAPPU_A2A_URL must use HTTPS (HTTP is allowed only for localhost)");
+    }
+    return { Authorization: `Bearer ${this.apiKey}` };
+  }
+
   private async rpc<T>(
     method: string,
     params: Record<string, unknown>,
@@ -201,7 +217,7 @@ export class A2aClient {
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json",
-        ...(this.apiKey ? { Authorization: `Bearer ${this.apiKey}` } : {}),
+        ...this.authorization(),
       },
       body: JSON.stringify({
         jsonrpc: "2.0",
@@ -259,7 +275,7 @@ export class A2aClient {
     const response = await fetch(url, {
       headers: {
         Accept: "application/json",
-        ...(this.apiKey ? { Authorization: `Bearer ${this.apiKey}` } : {}),
+        ...this.authorization(),
       },
       signal: AbortSignal.timeout(this.timeoutMs),
     });

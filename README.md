@@ -84,7 +84,7 @@ export SUWAPPU_A2A_POLL_TIMEOUT_MS=120000
 export SUWAPPU_OPERATION_TIMEOUT_MS=25000
 ```
 
-See `.env.example`.
+`SUWAPPU_A2A_URL` receives your API key, so it must use HTTPS, except on localhost. See `.env.example`.
 
 ## Run
 

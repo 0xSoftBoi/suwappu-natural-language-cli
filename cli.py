@@ -15,9 +15,10 @@ import re
 import signal
 import sys
 import time
+import unicodedata
 from decimal import Decimal
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import requests
 
@@ -70,6 +71,21 @@ def format_artifacts(artifacts: list[dict[str, Any]] | None) -> str:
             elif kind == "data" and "data" in part:
                 output.append(json.dumps(part["data"], indent=2))
     return "\n".join(output)
+
+
+def printable(value: Any) -> Any:
+    """Strip terminal controls from every string in an upstream JSON value."""
+    if isinstance(value, str):
+        return "".join(
+            char
+            for char in value
+            if char in "\n\t" or unicodedata.category(char) not in ("Cc", "Cf")
+        )
+    if isinstance(value, list):
+        return [printable(item) for item in value]
+    if isinstance(value, dict):
+        return {key: printable(item) for key, item in value.items()}
+    return value
 
 
 def task_error(task: dict[str, Any]) -> str | None:
@@ -161,6 +177,20 @@ class A2aClient:
         self.request_id += 1
         return self.request_id
 
+    def _authorization(self) -> dict[str, str]:
+        if not self.api_key:
+            return {}
+        url = urlsplit(self.url)
+        if url.scheme != "https" and url.hostname not in (
+            "localhost",
+            "127.0.0.1",
+            "::1",
+        ):
+            raise RuntimeError(
+                "SUWAPPU_A2A_URL must use HTTPS (HTTP is allowed only for localhost)"
+            )
+        return {"Authorization": f"Bearer {self.api_key}"}
+
     def _rpc(
         self,
         method: str,
@@ -169,9 +199,8 @@ class A2aClient:
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
+            **self._authorization(),
         }
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
 
         response = requests.post(
             self.url,
@@ -186,7 +215,7 @@ class A2aClient:
         )
 
         try:
-            envelope = response.json()
+            envelope = printable(response.json())
         except requests.exceptions.JSONDecodeError as exc:
             response.raise_for_status()
             raise RuntimeError("Suwappu A2A returned invalid JSON") from exc
@@ -215,7 +244,7 @@ class A2aClient:
             timeout=REQUEST_TIMEOUT_SECONDS,
         )
         response.raise_for_status()
-        card = response.json()
+        card = printable(response.json())
         if not isinstance(card, dict):
             raise RuntimeError("Suwappu Agent Card returned a non-object document")
         return card
@@ -225,9 +254,7 @@ class A2aClient:
 
         Used when the A2A price task fails on the server.
         """
-        headers = {"Accept": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
+        headers = {"Accept": "application/json", **self._authorization()}
         response = requests.get(
             urljoin(self.url, "/v1/agent/prices"),
             params={"symbols": ",".join(symbols)},

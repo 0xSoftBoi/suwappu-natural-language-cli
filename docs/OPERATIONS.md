@@ -12,6 +12,8 @@ Use distinct credentials per environment. Treat request text, task IDs, and retu
 
 - A timeout during `tasks/get` is safe to retry because it is a read.
 - A timeout during `message/send` is **outcome unknown**. Do not blindly replay the same customer intent; first inspect server/task state or require a deliberate new submission.
+- A `completed` task with `data.error` is a refusal, not a result. `--once` exits `1` for it, as it does for failed and canceled tasks.
+- A failed price task triggers one read of `GET /v1/agent/prices` on the A2A host. It uses the same API key and request budget.
 - Cancellation is explicit and best-effort. A failed cancellation request does not prove that work continued or stopped.
 - `history` in the interactive CLI is process-local convenience state, not an audit ledger. A hosted product needs its own durable task ledger.
 
@@ -32,7 +34,7 @@ Inject credentials through the runtime secret mechanism only when executing auth
 
 ## Health and SLO signals
 
-Track request success rate and latency by A2A method, terminal-task completion rate, poll-timeout rate, unknown-outcome `message/send` count, cancellation failures, rate-limit responses, and per-customer request/cost volume. Do not set an SLO around profitable quotes; market outcome is not service availability.
+Track request success rate and latency by A2A method, terminal-task completion rate, completed tasks that carry `data.error`, price-fallback count, poll-timeout rate, unknown-outcome `message/send` count, cancellation failures, rate-limit responses, and per-customer request/cost volume. Do not set an SLO around profitable quotes; market outcome is not service availability.
 
 ## Incident order
 

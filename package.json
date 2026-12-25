@@ -1,6 +1,6 @@
 {
   "name": "suwappu-natural-language-cli",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Operations-ready, read-only A2A 0.3 quote and discovery CLI for Suwappu",
   "type": "module",
   "bin": {

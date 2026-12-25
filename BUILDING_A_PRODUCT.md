@@ -16,7 +16,7 @@ Do not widen the A2A client's authority simply to climb this ladder. The handoff
 
 ## Store a task ledger, not just chat text
 
-For a multi-user product, persist an application-owned record containing the customer/request identity, A2A task ID, requested capability class, timestamps, terminal state, and a reference to the returned artifact. Keep API keys out of that record.
+For a multi-user product, persist an application-owned record containing the customer/request identity, A2A task ID, requested capability class, timestamps, terminal state, and a reference to the returned artifact. Keep API keys out of that record. Record `data.error` too: a refused quote still ends in the `completed` state.
 
 Treat `message/send` timeouts as **outcome unknown**. A retry may create another task. Reconcile through server/task state where possible and make any application-level repeat deliberate and auditable.
 

@@ -10,11 +10,12 @@ Use this example when you want an agent-to-agent natural-language front door and
 
 It demonstrates:
 
-- public Agent Card discovery at `/.well-known/agent.json`
+- public Agent Card discovery at `/.well-known/agent-card.json`
 - authenticated JSON-RPC `message/send`
 - A2A 0.3-style task lookup/cancel with `params.id`
 - compatibility with Suwappu response parts that carry `kind`, `type`, or both
 - terminal task handling plus bounded polling for `submitted` / `working`
+- reading `data.error` on `completed` tasks, because a refused request still completes
 - JSON-RPC error parsing even when the HTTP status is non-2xx
 - request timeouts and endpoint overrides
 - interactive and one-shot CLI modes
@@ -61,7 +62,7 @@ python cli.py --card
 Raw discovery is also just HTTP:
 
 ```bash
-curl https://api.suwappu.bot/.well-known/agent.json
+curl https://api.suwappu.bot/.well-known/agent-card.json
 ```
 
 Builders should discover the card instead of hard-coding a server version or skill count.
@@ -78,7 +79,7 @@ Optional overrides:
 
 ```bash
 export SUWAPPU_A2A_URL=https://api.suwappu.bot/a2a
-export SUWAPPU_AGENT_CARD_URL=https://api.suwappu.bot/.well-known/agent.json
+export SUWAPPU_AGENT_CARD_URL=https://api.suwappu.bot/.well-known/agent-card.json
 export SUWAPPU_A2A_POLL_TIMEOUT_MS=120000
 export SUWAPPU_OPERATION_TIMEOUT_MS=25000
 ```
@@ -110,15 +111,23 @@ python cli.py --once price ETH SOL
 
 | Input | Current A2A behavior |
 | --- | --- |
-| `swap 0.5 ETH to USDC on base` | Returns and caches a quote; does not execute |
+| `swap 0.5 ETH to USDC on base` | Returns and caches a same-chain quote; does not execute. Without `on <chain>` the server quotes on Ethereum |
 | `quote 100 USDC to WBTC on base` | Returns a quote |
-| `price ETH SOL BTC` | Returns current price data |
+| `price ETH SOL BTC` | The hosted price task currently fails; the CLI then reads `GET /v1/agent/prices` (see below) |
 | `chains` | Lists supported chains |
 | `tokens on solana` | Lists the built-in Solana token set |
 | `balance 0x...` | Returns a hint to use MCP/REST for the actual portfolio |
 | `help` | Returns server-side A2A help |
 
 Local CLI commands are `card`, `history`, `help`, and `quit`.
+
+### Price fallback
+
+The hosted A2A price handler currently ends every task that finds a symbol as `failed`. When a price question fails that way, the CLI reads the same prices from the agent REST API, `GET /v1/agent/prices`, on the same host and with the same API key, and says so on stderr. The A2A request still goes first, so the fallback stops being used once the server is fixed.
+
+### Exit codes
+
+`--once` exits `0` when the request succeeded and `1` when the task failed, was canceled, or completed with `data.error` (for example `quote_failed` or `unrecognized_command`). Results go to stdout; failures, the task id, and the fallback notice go to stderr.
 
 `history` is **local A2A task history**, not on-chain swap history. For actual portfolio data use MCP `get_portfolio`; for swap history use MCP `get_swap_history` or the agent REST API.
 
@@ -160,6 +169,7 @@ The Suwappu server currently accepts legacy `taskId` too, but new integrations s
 - Always parse the JSON-RPC envelope before assuming an HTTP error has no structured details.
 - Treat task ids as opaque and scoped to the authenticated agent.
 - Handle both immediately completed tasks and future asynchronous `submitted` / `working` tasks.
+- Treat `completed` as "the server answered," not as success: check `data.error` in the artifacts.
 - Bound polling and keep cancellation explicit.
 - Discover the Agent Card, but still design your application around the capabilities it intentionally allows.
 - If your product needs execution, make that a separate, explicit integration decision rather than inferring it from natural-language “swap.”

@@ -4,7 +4,7 @@ Thanks for improving the Suwappu Natural-Language CLI. Its authority boundary is
 
 ## Development
 
-Requires Bun 1.3.14+ and Python 3.12+ for the companion client.
+Requires Bun 1.4.5+ and Python 3.13 for the companion client.
 
 ```bash
 npm ci

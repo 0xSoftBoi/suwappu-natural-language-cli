@@ -1,7 +1,7 @@
 export const A2A_PROTOCOL_VERSION = "0.3";
 export const DEFAULT_A2A_URL = "https://api.suwappu.bot/a2a";
 export const DEFAULT_AGENT_CARD_URL =
-  "https://api.suwappu.bot/.well-known/agent.json";
+  "https://api.suwappu.bot/.well-known/agent-card.json";
 export const DEFAULT_REQUEST_TIMEOUT_MS = 25_000;
 
 export function requestTimeoutMs(
@@ -102,6 +102,73 @@ export function formatArtifacts(artifacts: A2aArtifact[] = []): string {
   return output.join("\n");
 }
 
+/**
+ * A refused request (for example a quote for an unknown token) arrives as a
+ * `completed` task whose data part carries `error`. Returns the reason, or null.
+ */
+export function taskError(task: A2aTask): string | null {
+  if (task.status.state !== "completed") {
+    return `Task ${task.status.state}: ${task.status.message ?? task.status.state}`;
+  }
+
+  const parts = (task.artifacts ?? []).flatMap((artifact) => artifact.parts ?? []);
+  for (const part of parts) {
+    if ((part.kind ?? part.type) !== "data" || !("data" in part)) continue;
+    const data = part.data as { error?: unknown; message?: unknown } | null;
+    if (!data || typeof data.error !== "string" || !data.error) continue;
+
+    const text = parts
+      .flatMap((entry) => ("text" in entry && entry.text ? [entry.text] : []))
+      .join("\n");
+    const reason = text || (typeof data.message === "string" ? data.message : "");
+    return `Request failed (${data.error})${reason ? `: ${reason}` : ""}`;
+  }
+  return null;
+}
+
+/** Symbols in a price question, read the way the hosted A2A route reads them. */
+export function parsePriceSymbols(text: string): string[] {
+  const lower = text.toLowerCase();
+  if (/(?:swap|quote|convert|exchange)\s+[\d.]+\s+\w+\s+(?:to|for|into)\s+\w+/.test(lower)) {
+    return [];
+  }
+  const match = lower.match(/prices?(?:\s+of)?\s+(.+)/);
+  const symbols = (match?.[1] ?? "")
+    .split(/[\s,]+/)
+    .map((symbol) => symbol.replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, "").toUpperCase())
+    .filter((symbol) => symbol && symbol !== "AND");
+  return [...new Set(symbols)].slice(0, 20);
+}
+
+export interface PriceEntry {
+  usd: number;
+  change_24h: number | null;
+}
+
+function formatUsd(usd: number): string {
+  return usd >= 1
+    ? usd.toFixed(2)
+    : usd.toLocaleString("en-US", { maximumSignificantDigits: 4, useGrouping: false });
+}
+
+export function formatPrices(
+  symbols: string[],
+  prices: Record<string, PriceEntry>,
+): string {
+  return symbols
+    .map((symbol) => {
+      const price = prices[symbol];
+      if (typeof price?.usd !== "number") return `${symbol}: no price data`;
+      const change = price.change_24h;
+      return `${symbol}: $${formatUsd(price.usd)} (${
+        typeof change === "number"
+          ? `${change >= 0 ? "+" : ""}${change.toFixed(2)}%`
+          : "24h change unavailable"
+      })`;
+    })
+    .join("\n");
+}
+
 function parseJson<T>(raw: string, label: string): T {
   try {
     return JSON.parse(raw) as T;
@@ -180,6 +247,35 @@ export class A2aClient {
       throw new Error("Suwappu Agent Card returned a non-object document");
     }
     return card as Record<string, unknown>;
+  }
+
+  /**
+   * Read-only price lookup on the agent REST API, on the same host as A2A.
+   * Used when the A2A price task fails on the server.
+   */
+  async getPrices(symbols: string[]): Promise<Record<string, PriceEntry>> {
+    const url = new URL("/v1/agent/prices", this.url);
+    url.searchParams.set("symbols", symbols.join(","));
+    const response = await fetch(url, {
+      headers: {
+        Accept: "application/json",
+        ...(this.apiKey ? { Authorization: `Bearer ${this.apiKey}` } : {}),
+      },
+      signal: AbortSignal.timeout(this.timeoutMs),
+    });
+    const raw = await response.text();
+    if (!response.ok) {
+      throw new Error(`Suwappu prices HTTP ${response.status}`);
+    }
+
+    const body = parseJson<{ prices?: Record<string, PriceEntry> } | null>(
+      raw,
+      "Suwappu prices",
+    );
+    if (!body?.prices || typeof body.prices !== "object") {
+      throw new Error("Suwappu prices returned no price object");
+    }
+    return body.prices;
   }
 
   sendMessage(text: string): Promise<A2aTaskResult> {

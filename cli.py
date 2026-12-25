@@ -11,16 +11,19 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import signal
 import sys
 import time
+from decimal import Decimal
 from typing import Any
+from urllib.parse import urljoin
 
 import requests
 
 A2A_PROTOCOL_VERSION = "0.3"
 DEFAULT_A2A_URL = "https://api.suwappu.bot/a2a"
-DEFAULT_AGENT_CARD_URL = "https://api.suwappu.bot/.well-known/agent.json"
+DEFAULT_AGENT_CARD_URL = "https://api.suwappu.bot/.well-known/agent-card.json"
 REQUEST_TIMEOUT_SECONDS = 30
 DEFAULT_POLL_TIMEOUT_SECONDS = 120
 SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
@@ -67,6 +70,75 @@ def format_artifacts(artifacts: list[dict[str, Any]] | None) -> str:
             elif kind == "data" and "data" in part:
                 output.append(json.dumps(part["data"], indent=2))
     return "\n".join(output)
+
+
+def task_error(task: dict[str, Any]) -> str | None:
+    """Return why a finished task did not succeed, or None.
+
+    A refused request (for example a quote for an unknown token) arrives as a
+    "completed" task whose data part carries "error".
+    """
+    status = task["status"]
+    state = str(status.get("state", "unknown"))
+    if state != "completed":
+        return f"Task {state}: {status.get('message', state)}"
+
+    parts = [
+        part
+        for artifact in task.get("artifacts") or []
+        for part in artifact.get("parts", [])
+        if isinstance(part, dict)
+    ]
+    for part in parts:
+        data = part.get("data")
+        if not isinstance(data, dict):
+            continue
+        code = data.get("error")
+        if not isinstance(code, str) or not code:
+            continue
+        text = "\n".join(
+            entry["text"] for entry in parts if isinstance(entry.get("text"), str)
+        )
+        reason = text or str(data.get("message") or "")
+        return f"Request failed ({code})" + (f": {reason}" if reason else "")
+    return None
+
+
+def parse_price_symbols(text: str) -> list[str]:
+    """Read symbols from a price question the way the hosted A2A route does."""
+    lower = text.lower()
+    if re.search(
+        r"(?:swap|quote|convert|exchange)\s+[\d.]+\s+\w+\s+(?:to|for|into)\s+\w+",
+        lower,
+    ):
+        return []
+    match = re.search(r"prices?(?:\s+of)?\s+(.+)", lower)
+    if not match:
+        return []
+    symbols = (
+        re.sub(r"^[^a-z0-9]+|[^a-z0-9]+$", "", word).upper()
+        for word in re.split(r"[\s,]+", match.group(1))
+    )
+    return list(dict.fromkeys(s for s in symbols if s and s != "AND"))[:20]
+
+
+def format_prices(symbols: list[str], prices: dict[str, Any]) -> str:
+    lines: list[str] = []
+    for symbol in symbols:
+        entry = prices.get(symbol)
+        usd = entry.get("usd") if isinstance(entry, dict) else None
+        if not isinstance(usd, (int, float)):
+            lines.append(f"{symbol}: no price data")
+            continue
+        amount = f"{usd:.2f}" if usd >= 1 else f"{Decimal(f'{usd:.4g}'):f}"
+        change = entry.get("change_24h")
+        moved = (
+            f"{change:+.2f}%"
+            if isinstance(change, (int, float))
+            else "24h change unavailable"
+        )
+        lines.append(f"{symbol}: ${amount} ({moved})")
+    return "\n".join(lines)
 
 
 class A2aClient:
@@ -148,6 +220,28 @@ class A2aClient:
             raise RuntimeError("Suwappu Agent Card returned a non-object document")
         return card
 
+    def get_prices(self, symbols: list[str]) -> dict[str, Any]:
+        """Read-only price lookup on the agent REST API, on the same host as A2A.
+
+        Used when the A2A price task fails on the server.
+        """
+        headers = {"Accept": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        response = requests.get(
+            urljoin(self.url, "/v1/agent/prices"),
+            params={"symbols": ",".join(symbols)},
+            headers=headers,
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+        if not response.ok:
+            raise RuntimeError(f"Suwappu prices HTTP {response.status_code}")
+        body = response.json()
+        prices = body.get("prices") if isinstance(body, dict) else None
+        if not isinstance(prices, dict):
+            raise RuntimeError("Suwappu prices returned no price object")
+        return prices
+
     def send_message(self, text: str) -> dict[str, Any]:
         return self._rpc("message/send", build_message_params(text))
 
@@ -192,16 +286,6 @@ def update_history(task: dict[str, Any]) -> None:
     )
 
 
-def render_task(task: dict[str, Any]) -> None:
-    status = task["status"]
-    state = str(status.get("state", "unknown"))
-    if state == "completed":
-        output = format_artifacts(task.get("artifacts"))
-        print(output or status.get("message", "Done."))
-    elif state in {"failed", "canceled"}:
-        print(f"Task {state}: {status.get('message', state)}")
-
-
 def poll_timeout_seconds() -> float:
     raw = os.environ.get(
         "SUWAPPU_A2A_POLL_TIMEOUT_MS",
@@ -227,7 +311,6 @@ def poll_task(client: A2aClient, task_id: str) -> dict[str, Any]:
             state = str(task["status"].get("state", "unknown"))
             if is_terminal_state(state):
                 sys.stdout.write("\r" + " " * 48 + "\r")
-                render_task(task)
                 return task
 
             sys.stdout.write(
@@ -245,18 +328,32 @@ def poll_task(client: A2aClient, task_id: str) -> dict[str, Any]:
     )
 
 
-def handle_response(client: A2aClient, result: dict[str, Any]) -> dict[str, Any]:
+def handle_response(client: A2aClient, result: dict[str, Any], text: str) -> bool:
+    """Render the finished task. Returns False when the request did not succeed."""
     task = extract_task(result)
     update_history(task)
-    state = str(task["status"].get("state", "unknown"))
-
-    if is_terminal_state(state):
-        render_task(task)
-    elif state in {"submitted", "working"}:
+    if task["status"].get("state") in {"submitted", "working"}:
         task = poll_task(client, task["id"])
-    else:
-        print(f"Unexpected task state: {state}")
-    return task
+
+    error = task_error(task)
+    if error is None:
+        output = format_artifacts(task.get("artifacts"))
+        print(output or task["status"].get("message", "Done."))
+        return True
+
+    failed = task["status"].get("state") == "failed"
+    symbols = parse_price_symbols(text) if failed else []
+    if symbols:
+        prices = client.get_prices(symbols)
+        print(
+            "A2A price task failed; prices read from GET /v1/agent/prices.",
+            file=sys.stderr,
+        )
+        print(format_prices(symbols, prices))
+        return any(symbol in prices for symbol in symbols)
+
+    print(error, file=sys.stderr)
+    return False
 
 
 def print_history() -> None:
@@ -287,6 +384,8 @@ def print_help() -> None:
     chains
     tokens on solana
     balance 0x...                    # returns a portfolio integration hint
+
+  Quotes are same-chain. Without "on <chain>" the server quotes on Ethereum.
 
   Local commands:
     card      Inspect Suwappu's public Agent Card
@@ -375,8 +474,10 @@ def main() -> None:
 
     if args.once:
         text = " ".join(args.once).strip()
-        task = handle_response(client, client.send_message(text))
-        print(f"A2A task: {task['id']}", file=sys.stderr)
+        result = client.send_message(text)
+        print(f"A2A task: {extract_task(result)['id']}", file=sys.stderr)
+        if not handle_response(client, result, text):
+            raise SystemExit(1)
         return
 
     setup_signal_handler(client)
@@ -410,7 +511,7 @@ def main() -> None:
             continue
 
         try:
-            handle_response(client, client.send_message(user_input))
+            handle_response(client, client.send_message(user_input), user_input)
         except (RuntimeError, requests.RequestException) as exc:
             message = str(exc)
             if "429" in message:

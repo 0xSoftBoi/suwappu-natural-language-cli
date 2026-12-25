@@ -10,7 +10,10 @@ import * as readline from "node:readline";
 import {
   A2aClient,
   formatArtifacts,
+  formatPrices,
   isTerminalState,
+  parsePriceSymbols,
+  taskError,
   type A2aTask,
 } from "./a2a.js";
 
@@ -33,19 +36,6 @@ function pollTimeoutMs(): number {
     process.env.SUWAPPU_A2A_POLL_TIMEOUT_MS ?? DEFAULT_POLL_TIMEOUT_MS,
   );
   return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_POLL_TIMEOUT_MS;
-}
-
-function renderTask(task: A2aTask): void {
-  const state = task.status.state;
-  if (state === "completed") {
-    const output = formatArtifacts(task.artifacts);
-    console.log(output || task.status.message || "Done.");
-    return;
-  }
-
-  if (state === "failed" || state === "canceled") {
-    console.log(`Task ${state}: ${task.status.message ?? state}`);
-  }
 }
 
 function updateHistory(task: A2aTask): void {
@@ -75,7 +65,6 @@ async function pollTask(client: A2aClient, taskId: string): Promise<A2aTask> {
 
       if (isTerminalState(task.status.state)) {
         process.stdout.write("\r" + " ".repeat(48) + "\r");
-        renderTask(task);
         return task;
       }
 
@@ -94,23 +83,35 @@ async function pollTask(client: A2aClient, taskId: string): Promise<A2aTask> {
   );
 }
 
+/** Renders the finished task. Returns false when the request did not succeed. */
 async function handleResponse(
   client: A2aClient,
-  task: A2aTask,
-): Promise<void> {
+  sent: A2aTask,
+  text: string,
+): Promise<boolean> {
+  let task = sent;
   updateHistory(task);
 
-  if (isTerminalState(task.status.state)) {
-    renderTask(task);
-    return;
-  }
-
   if (task.status.state === "submitted" || task.status.state === "working") {
-    await pollTask(client, task.id);
-    return;
+    task = await pollTask(client, task.id);
   }
 
-  console.log(`Unexpected task state: ${task.status.state}`);
+  const error = taskError(task);
+  if (!error) {
+    console.log(formatArtifacts(task.artifacts) || task.status.message || "Done.");
+    return true;
+  }
+
+  const symbols = task.status.state === "failed" ? parsePriceSymbols(text) : [];
+  if (symbols.length) {
+    const prices = await client.getPrices(symbols);
+    console.error("A2A price task failed; prices read from GET /v1/agent/prices.");
+    console.log(formatPrices(symbols, prices));
+    return symbols.some((symbol) => prices[symbol]);
+  }
+
+  console.error(error);
+  return false;
 }
 
 function printHistory(): void {
@@ -143,6 +144,8 @@ function printHelp(): void {
     chains
     tokens on solana
     balance 0x...                    # returns a portfolio integration hint
+
+  Quotes are same-chain. Without "on <chain>" the server quotes on Ethereum.
 
   Local commands:
     card      Inspect Suwappu's public Agent Card
@@ -198,8 +201,8 @@ function renderCardSummary(card: Record<string, unknown>): void {
 async function runOnce(client: A2aClient, text: string): Promise<void> {
   if (!text.trim()) throw new Error("--once requires a natural-language message");
   const { task } = await client.sendMessage(text.trim());
-  await handleResponse(client, task);
   console.error(`A2A task: ${task.id}`);
+  if (!(await handleResponse(client, task, text))) process.exitCode = 1;
 }
 
 async function main(): Promise<void> {
@@ -305,7 +308,7 @@ async function main(): Promise<void> {
     rl.pause();
     try {
       const { task } = await client.sendMessage(input);
-      await handleResponse(client, task);
+      await handleResponse(client, task, input);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (message.includes("429")) {
